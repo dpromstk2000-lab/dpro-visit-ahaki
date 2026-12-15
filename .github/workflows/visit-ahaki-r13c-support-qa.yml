@@ -1,0 +1,115 @@
+name: VISIT AHAKI R13C isolated browser QA
+on:
+  pull_request:
+    paths:
+      - 'owner-demo.html'
+      - 'owner.html'
+      - 'staff.html'
+      - 'customer.html'
+      - 'system-check.html'
+      - 'guide.html'
+      - 'support-print.html'
+      - '.github/workflows/visit-ahaki-r13c-support-qa.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  isolated-qa:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install browser and Japanese fonts
+        run: |
+          python -m pip install playwright==1.51.0
+          python -m playwright install --with-deps chromium
+          sudo apt-get update -qq
+          sudo apt-get install -y fonts-noto-cjk poppler-utils
+      - name: Run isolated browser QA (no deployment or API writes)
+        shell: bash
+        run: |
+          cat > /tmp/visit-ahaki-r13c-qa.py <<'PYQA'
+          from pathlib import Path
+          from playwright.sync_api import sync_playwright
+          import threading,http.server,functools,json,subprocess,re,sys
+          root=Path.cwd();out=Path('r13c-qa-artifact');out.mkdir(exist_ok=True)
+          class Handler(http.server.SimpleHTTPRequestHandler):
+           def log_message(self,*a): pass
+          srv=http.server.ThreadingHTTPServer(('127.0.0.1',0),functools.partial(Handler,directory=str(root)));threading.Thread(target=srv.serve_forever,daemon=True).start();base=f'http://127.0.0.1:{srv.server_port}/';roles=['owner','office','staff','patient','family']; checks=[];errors=[];blocked=[]
+          def check(name,fn):
+           try: fn();checks.append({'test':name,'result':'PASS'})
+           except Exception as e: checks.append({'test':name,'result':'FAIL','error':str(e)});print('FAIL',name,str(e)[:400],flush=True)
+          with sync_playwright() as p:
+           browser=p.chromium.launch(args=['--no-sandbox'])
+           def route(r):
+            if r.request.url.startswith(base) and r.request.method=='GET':r.continue_()
+            else:blocked.append({'method':r.request.method,'url':r.request.url});r.abort()
+           for width in [1440,768,390,320]:
+            ctx=browser.new_context(viewport={'width':width,'height':900 if width>620 else 640},has_touch=width<=620);ctx.route('**/*',route);ctx.on('page',lambda pg:pg.on('pageerror',lambda e:errors.append(str(e))))
+            page=ctx.new_page();page.set_default_timeout(2000)
+            for role in roles:
+             def test():
+              page.goto(base+'owner-demo.html?role='+role)
+              if page.locator('#login').is_visible():page.locator('#code').fill('1234');page.locator('#enter').click()
+              assert page.locator('#supportEntry').count()==1 and page.locator('#nav > button:last-child').inner_text()=='操作サポート'
+              n=page.locator('#nav > button').count()-1
+              for i in range(n):
+               page.locator('#nav > button').nth(i).evaluate('e=>e.click()');assert page.locator('#supportEntry').count()==1;assert not page.locator('#supportDialog').is_visible();assert page.locator('#body').get_by_text('操作サポート',exact=True).count()==0
+              page.locator('#nav > button').nth(1).evaluate('e=>e.click()');page.locator('#supportEntry').click();assert page.locator('#supportDialog').is_visible();assert page.locator('[data-support]').count()==3
+              assert page.locator('.supportCards').evaluate('e=>getComputedStyle(e).gridTemplateColumns.split(" ").length')==(3 if width>620 else 1)
+              assert page.locator('#supportDialog').evaluate('e=>e.getBoundingClientRect().right<=innerWidth&&e.getBoundingClientRect().bottom<=innerHeight')
+              assert page.locator('#supportClose').evaluate('e=>e.getBoundingClientRect().bottom<=innerHeight');
+              if role=='owner':page.screenshot(path=str(out/f'popup-{width}.png'))
+              page.keyboard.press('Escape');assert not page.locator('#supportDialog').is_visible();assert page.locator('#title').inner_text()=='訪問カレンダー'
+              for kind in ['guide','print']:
+               page.locator('#supportEntry').click()
+               with ctx.expect_page(timeout=4000) as new:page.locator('[data-support='+kind+']').click()
+               tab=new.value;tab.wait_for_load_state();assert tab.locator('#roles [aria-pressed=true]').count()==1;assert 'role='+role in tab.url;tab.close()
+              page.locator('#supportEntry').click();page.locator('[data-support=tutorial]').click();assert page.locator('#tutorialCard').is_visible();assert len(ctx.pages)==1
+              count=n-1
+              for i in range(count):
+               assert page.locator('#tutorialProgress').inner_text().startswith(f'{i+1} / {count}')
+               assert page.locator('#tutorialCard').evaluate('e=>{let a=e.getBoundingClientRect(),b=document.querySelector("#title").getBoundingClientRect();return a.x>=0&&a.y>=0&&a.right<=innerWidth+1&&a.bottom<=innerHeight+1&&(a.right<=b.left||a.left>=b.right||a.bottom<=b.top||a.top>=b.bottom)}'),f'card overlap step {i+1}'
+               if role=='owner' and i==0:page.screenshot(path=str(out/f'tour-{width}.png'))
+               page.locator('#tutorialNext').evaluate('e=>e.click()')
+              assert not page.locator('#tutorialCard').is_visible();assert page.locator('#title').inner_text()=='訪問カレンダー'
+             check(f'demo {role} {width}',test)
+            ctx.close()
+           ctx=browser.new_context(viewport={'width':1440,'height':900});ctx.route('**/*',route);ctx.on('page',lambda pg:pg.on('pageerror',lambda e:errors.append(str(e))));page=ctx.new_page();page.set_default_timeout(2000)
+           for role in roles:
+            def guide():
+             page.goto(base+'guide.html?role='+role);n=page.locator('#index button').count();assert n>=8
+             for i in range(n):page.locator('#index button').nth(i).evaluate('e=>e.click()');assert page.locator('#article h2').inner_text()==page.locator('#index button').nth(i).inner_text()
+             assert not page.get_by_role('button',name='印刷・PDF保存').count()
+             for w in [390,320]:
+              page.set_viewport_size({'width':w,'height':640});assert page.locator('#select').is_visible();page.locator('#select').select_option('faq');assert '困ったとき' in page.locator('#article h2').inner_text();assert page.evaluate('document.documentElement.scrollWidth<=innerWidth');page.set_viewport_size({'width':1440,'height':900})
+            check('guide '+role,guide)
+            for kind in ['quick','detail']:
+             def pdf():
+              page.goto(base+'support-print.html?role='+role);page.locator('#'+kind).click();page.evaluate('()=>{window.__prints=0;window.print=()=>window.__prints++}');page.locator('#print').click();assert page.evaluate('window.__prints')==1
+              path=out/f'{role}-{kind}.pdf';page.pdf(path=str(path),prefer_css_page_size=True,print_background=True);info=subprocess.check_output(['pdfinfo',str(path)],text=True);pages=int(re.search(r'Pages:\s+(\d+)',info).group(1));assert 'A4' in info;assert (pages==1 if kind=='quick' else pages>=1)
+              print(role,kind,pages,flush=True)
+             check('print '+role+' '+kind,pdf)
+           for file,role in [('owner.html','owner'),('staff.html','staff'),('customer.html','patient'),('system-check.html','owner')]:
+            def api():
+             page.goto(base+file);assert page.locator('nav > :last-child').inner_text()=='操作サポート';page.locator('#supportEntry').click();assert page.locator('#supportDialog').is_visible()
+             with ctx.expect_page(timeout=4000) as new:page.locator('[data-support=tutorial]').click()
+             tab=new.value;tab.wait_for_load_state();assert 'owner-demo.html?role='+role+'&tutorial=1' in tab.url
+             if tab.locator('#login').is_visible():tab.locator('#code').fill('1234');tab.locator('#enter').click()
+             assert tab.locator('#tutorialCard').is_visible();tab.close()
+            check('API nav '+file,api)
+           ctx.close();browser.close()
+          res={'checks':checks,'errors':errors,'blocked':blocked};(out/'QA.json').write_text(json.dumps(res,ensure_ascii=False,indent=2));print('SUMMARY',len(checks),sum(c['result']=='PASS' for c in checks),'errors',errors,'blocked',blocked,flush=True)
+
+          assert all(c['result']=='PASS' for c in checks), 'QA checks failed'
+          assert not errors, 'Page errors detected'
+          assert not [r for r in blocked if r['method']!='GET' or not r['url'].endswith('/system-check')], 'Unexpected network request'
+          PYQA
+          python /tmp/visit-ahaki-r13c-qa.py
+      - name: Upload QA evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: visit-ahaki-r13c-qa
+          path: r13c-qa-artifact/
+          if-no-files-found: warn
