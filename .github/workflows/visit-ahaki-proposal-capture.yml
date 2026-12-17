@@ -1,0 +1,129 @@
+name: VISIT AHAKI proposal isolated capture
+on:
+  push:
+    branches: [proposal-capture-20261217]
+    paths: ['.github/workflows/visit-ahaki-proposal-capture.yml']
+permissions:
+  contents: read
+jobs:
+  isolated-capture:
+    if: github.repository == 'dpromstk2000-lab/dpro-visit-ahaki' && github.ref == 'refs/heads/proposal-capture-20261217'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify exact baseline and isolate original demo
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE=3c85822fb1889c2d0398a5e4f8f7bbb1cf8df950
+          git merge-base --is-ancestor "$BASE" HEAD
+          test "$(git diff --name-only "$BASE" HEAD)" = '.github/workflows/visit-ahaki-proposal-capture.yml'
+          test "$(git hash-object owner-demo.html)" = bf6a5b20c292f00d62bb0a9b5ed409a40474b69a
+          test "$(git hash-object guide.html)" = edc124f2f7e022de22906c4aa0605b83740b9083
+          test "$(git hash-object support-print.html)" = be146581f22cca40a67a18330d7a4d2aadc5171e
+          grep -Fq "connect-src 'none'" owner-demo.html
+          grep -Fq "form-action 'none'" owner-demo.html
+      - name: Install browser dependencies
+        run: |
+          python -m pip install playwright==1.51.0
+          python -m playwright install --with-deps chromium
+          sudo apt-get update -qq
+          sudo apt-get install -y fonts-noto-cjk
+      - name: Local-only original demo capture
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > /tmp/ahaki_capture.py <<'PY_CAPTURE'
+          from pathlib import Path
+          import functools, http.server, threading, json, subprocess, shutil, tempfile, hashlib
+          from playwright.sync_api import sync_playwright
+          root=Path.cwd(); out=root/'visit-ahaki-capture-evidence'; out.mkdir(exist_ok=True)
+          allowed=['owner-demo.html','guide.html','support-print.html']
+          checks=[]; screenshots=[]; errors=[]; blocked=[]
+          roles={'owner':{'dashboard':'今日の訪問・確認事項','calendar':'訪問カレンダー','visits':'訪問予定・担当割当','patients':'患者・家族情報','practitioners':'施術者一覧','records':'施術記録','changes':'変更希望・継続訪問','contacts':'申し送り・家族連絡','claim':'同意・療養費準備','check':'SYSTEM CHECK（模擬）','settings':'事業所設定'},'office':{'dashboard':'今日の訪問・確認事項','visits':'訪問予定・担当割当','changes':'変更希望・継続訪問','contacts':'申し送り・家族連絡','claim':'同意・療養費準備'},'staff':{'dashboard':'今日の訪問・確認事項','calendar':'訪問カレンダー','visits':'訪問予定・担当割当','records':'施術記録'},'patient':{'dashboard':'今日の訪問・確認事項','visits':'訪問予定・担当割当','changes':'変更希望・継続訪問'},'family':{'dashboard':'今日の訪問・確認事項','visits':'訪問予定・担当割当','changes':'変更希望・継続訪問'}}
+          def check(name, fn):
+              try: fn(); checks.append({'name':name,'result':'PASS'})
+              except Exception as e: checks.append({'name':name,'result':'FAIL','error':str(e)}); print('FAIL',name,str(e),flush=True)
+          with tempfile.TemporaryDirectory() as temp:
+              for name in allowed: shutil.copyfile(root/name,Path(temp)/name)
+              class Handler(http.server.SimpleHTTPRequestHandler):
+                  def log_message(self,*args): pass
+                  def do_POST(self): self.send_error(405)
+              srv=http.server.ThreadingHTTPServer(('127.0.0.1',0),functools.partial(Handler,directory=temp)); threading.Thread(target=srv.serve_forever,daemon=True).start()
+              base=f'http://127.0.0.1:{srv.server_port}/'
+              from urllib.parse import urlsplit
+              def route(r):
+                  u=urlsplit(r.request.url)
+                  if r.request.method=='GET' and r.request.url.startswith(base) and u.path in ['/'+n for n in allowed]: r.continue_()
+                  else: blocked.append({'url':r.request.url,'method':r.request.method});r.abort()
+              with sync_playwright() as p:
+                  browser=p.chromium.launch(args=['--no-sandbox','--disable-background-networking'])
+                  def context(w,h):
+                      ctx=browser.new_context(viewport={'width':w,'height':h},locale='ja-JP',timezone_id='Asia/Tokyo',service_workers='block',has_touch=w<621)
+                      ctx.route('**/*',route);ctx.on('page',lambda pg:pg.on('pageerror',lambda e:errors.append(str(e)))); return ctx
+                  def visit(page,role,section,title):
+                      page.goto(base+'owner-demo.html?role='+role+'&section='+section,wait_until='load')
+                      if page.locator('#login').is_visible(): page.locator('#code').fill('1234');page.locator('#enter').click()
+                      assert page.locator('#title').inner_text()==title
+                      assert page.locator('#body').is_visible() and page.locator('#body').inner_text().strip()
+                      assert page.locator('#supportEntry').count()==1
+                      assert page.locator('#nav > button:last-child').inner_text()=='操作サポート'
+                  def shot(page,name,role,section):
+                      assert page.evaluate('document.documentElement.scrollWidth<=innerWidth+1'), 'Horizontal overflow'
+                      target=out/(name+'.png');page.screenshot(path=str(target),full_page=True,animations='disabled')
+                      screenshots.append({'file':target.name,'role':role,'section':section,'title':page.locator('#title').inner_text(),'viewport':page.viewport_size,'sha256':hashlib.sha256(target.read_bytes()).hexdigest(),'source':'isolated original DEMO (not production)'})
+                  for role,sections in roles.items():
+                      w,h=(1440,900) if role in ['owner','office'] else (390,844)
+                      ctx=context(w,h);page=ctx.new_page();page.set_default_timeout(5000)
+                      for section,title in sections.items():
+                          def capture():
+                              visit(page,role,section,title);shot(page,f'{role}-{section}-{w}',role,section)
+                              if role=='office': assert not page.locator('#nav').get_by_role('button',name='施術記録',exact=True).count()
+                              if role in ['staff','patient','family']: assert not page.locator('#nav').get_by_role('button',name='事業所設定',exact=True).count()
+                              if role in ['patient','family']: assert '架空患者 B' not in page.locator('#body').inner_text() and '架空患者 C' not in page.locator('#body').inner_text()
+                          check(f'capture {role} {section}',capture)
+                      ctx.close()
+                  ctx=context(1440,900);page=ctx.new_page();page.set_default_timeout(5000)
+                  def calendar():
+                      visit(page,'owner','calendar',roles['owner']['calendar'])
+                      for mode,label in [('day','日'),('month','月')]:
+                          page.locator('#body').get_by_role('button',name=label,exact=True).click();shot(page,'owner-calendar-'+mode,'owner','calendar-'+mode)
+                      page.locator('#body').get_by_role('button',name='日',exact=True).click()
+                      slots=page.locator('.slot strong').all_inner_texts();assert slots and all(t.endswith((':00',':30')) for t in slots)
+                  check('calendar day/month and 30-minute grid',calendar)
+                  def support():
+                      visit(page,'owner','dashboard',roles['owner']['dashboard']);page.locator('#supportEntry').click();assert page.locator('#supportDialog').is_visible() and page.locator('[data-support]').count()==3;shot(page,'owner-support','owner','support');page.keyboard.press('Escape');assert not page.locator('#supportDialog').is_visible()
+                  check('support three cards',support);ctx.close()
+                  ctx=context(390,844);page=ctx.new_page();page.set_default_timeout(5000)
+                  def staff_flow():
+                      visit(page,'staff','visits',roles['staff']['visits']);row=page.locator('#body .row').filter(has=page.get_by_role('button',name='到着',exact=True)).first;row.get_by_role('button',name='到着',exact=True).click()
+                      row=page.locator('#body .row').filter(has_text='架空患者 A').filter(has=page.get_by_role('button',name='施術記録（模擬）',exact=True)).first
+                      assert row.get_by_role('button',name='完了',exact=True).is_disabled();shot(page,'staff-arrival','staff','arrival')
+                      row.get_by_role('button',name='施術記録（模擬）',exact=True).click();row.get_by_role('button',name='完了',exact=True).click();assert '模擬保存' in page.locator('#message').inner_text();shot(page,'staff-completed','staff','completed')
+                      page.reload();assert page.locator('#body .row').filter(has_text='架空患者 A').filter(has_text='完了').count()>=1
+                  check('staff arrival / record / completion / reload',staff_flow);ctx.close()
+                  for w,h in [(768,1024),(390,844),(320,640)]:
+                      ctx=context(w,h);page=ctx.new_page();page.set_default_timeout(5000)
+                      def responsive():
+                          visit(page,'owner','dashboard',roles['owner']['dashboard']);shot(page,f'owner-dashboard-{w}','owner','dashboard')
+                      check(f'owner responsive {w}',responsive);ctx.close()
+                  browser.close()
+              srv.shutdown()
+          result={'baseline':'3c85822fb1889c2d0398a5e4f8f7bbb1cf8df950','capture_commit':subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip(),'checks':checks,'screenshots':screenshots,'page_errors':errors,'blocked_requests':blocked,'pass':sum(c['result']=='PASS' for c in checks),'fail':sum(c['result']=='FAIL' for c in checks),'capture_standard':'Exact CENTRAL CAPTURE_QA_STANDARD.txt not available in preparation; final compliance review required.','status':'PASS_CAPTURE_TESTS' if not errors and not blocked and all(c['result']=='PASS' for c in checks) else 'FAIL_CAPTURE_TESTS'}
+          (out/'CAPTURE_QA.json').write_text(json.dumps(result,ensure_ascii=False,indent=2));print(json.dumps({k:v for k,v in result.items() if k not in ['checks','screenshots']},ensure_ascii=False));assert result['status']=='PASS_CAPTURE_TESTS'
+          PY_CAPTURE
+          python /tmp/ahaki_capture.py
+          git diff --exit-code
+          git diff --cached --exit-code
+      - name: Upload isolated capture evidence (not published)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: visit-ahaki-proposal-capture-evidence
+          path: visit-ahaki-capture-evidence/
+          if-no-files-found: warn
+          retention-days: 14
